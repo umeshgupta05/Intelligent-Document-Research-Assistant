@@ -1,11 +1,14 @@
+import base64
 import os
 from typing import TypedDict
 
 from langchain_aws import ChatBedrockConverse
+from langchain_core.messages import HumanMessage
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_tavily import TavilySearch
 from langgraph.graph import END, START, StateGraph
+from langgraph.types import RetryPolicy
 
 NOT_FOUND = "NOT_FOUND"
 MAX_TRIES = 2
@@ -20,7 +23,7 @@ GRADE_SYSTEM = "You grade whether a document excerpt is relevant to a question. 
 GRADE_HUMAN = "Question: {question}\n\nExcerpt:\n{excerpt}"
 
 GENERATE_SYSTEM = (
-    "Answer the question using only the context and the conversation. Be concise and accurate. "
+    "Answer the question using only the context, supplied images, and the conversation. Be concise and accurate. "
     "If the context does not answer it, say that you could not find an answer."
 )
 GENERATE_HUMAN = "Conversation:\n{history}\n\nContext:\n{context}\n\nQuestion: {question}"
@@ -34,7 +37,7 @@ KNOW_HUMAN = "Conversation:\n{history}\n\nQuestion: {question}"
 WEB_QUERY_SYSTEM = "Rewrite the question as a short keyword web search query. Return only the query."
 WEB_QUERY_HUMAN = "Question: {question}"
 
-GROUND_SYSTEM = "You check whether an answer is fully supported by the context. Reply with only yes or no."
+GROUND_SYSTEM = "You check whether an answer is fully supported by the context or supplied images. Reply with only yes or no."
 GROUND_HUMAN = "Context:\n{context}\n\nAnswer:\n{answer}"
 
 USEFUL_SYSTEM = "You check whether an answer addresses the question. Reply with only yes or no."
@@ -48,6 +51,7 @@ class State(TypedDict, total=False):
     docs: list
     context: str
     refs: list
+    images: list
     answer: str
     source: str
     tries: int
@@ -72,6 +76,26 @@ class Agent:
         chain = prompt | self.llm | StrOutputParser()
         return chain.invoke(variables).strip()
 
+    def ask_with_images(self, system, human, images, **variables):
+        if not images:
+            return self.ask(system, human, **variables)
+        prompt = ChatPromptTemplate.from_messages([("system", system), ("human", human)])
+        messages = prompt.format_messages(**variables)
+        content = [{"type": "text", "text": messages[-1].content}]
+        for image in images:
+            content.append(
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": image["media_type"],
+                        "data": base64.b64encode(image["data"]).decode("utf-8"),
+                    },
+                }
+            )
+        messages[-1] = HumanMessage(content=content)
+        return (self.llm | StrOutputParser()).invoke(messages).strip()
+
     def yes(self, system, human, **variables):
         return self.ask(system, human, **variables).lower().startswith("yes")
 
@@ -86,12 +110,32 @@ class Agent:
 
     def grade(self, state):
         kept = []
-        for doc in state["docs"]:
+        images = [doc for doc in state["docs"] if doc.metadata.get("kind") == "image"]
+        text_docs = [doc for doc in state["docs"] if doc.metadata.get("kind") != "image"]
+        for doc in text_docs:
             if self.yes(GRADE_SYSTEM, GRADE_HUMAN, question=state["query"], excerpt=doc.page_content):
                 kept.append(doc)
         context = "\n\n".join(f"[{d.metadata['source']}] {d.page_content}" for d in kept)
         refs = [f"{d.metadata['source']}: {d.page_content[:300]}" for d in kept]
-        return {"context": context, "refs": refs, "source": "Documents", "tries": 0}
+        image_ids = [doc.metadata["image_id"] for doc in images]
+        refs.extend(
+            {
+                "type": "image",
+                "source": doc.metadata["source"],
+                "url": f"/api/images/{doc.metadata['image_id']}",
+            }
+            for doc in images
+        )
+        if images:
+            image_context = "\n".join(f"[Image: {doc.metadata['source']}]" for doc in images)
+            context = f"{context}\n\n{image_context}".strip()
+        return {
+            "context": context,
+            "refs": refs,
+            "images": image_ids,
+            "source": "Documents",
+            "tries": 0,
+        }
 
     def knowledge(self, state):
         answer = self.ask(KNOW_SYSTEM, KNOW_HUMAN, history=state["history"], question=state["question"])
@@ -105,9 +149,11 @@ class Agent:
         return {"context": context, "refs": refs, "source": "Web search", "tries": 0}
 
     def generate(self, state):
-        answer = self.ask(
+        images = [self.rag.get_image(image_id) for image_id in state.get("images", [])]
+        answer = self.ask_with_images(
             GENERATE_SYSTEM,
             GENERATE_HUMAN,
+            images,
             history=state["history"],
             context=state["context"],
             question=state["question"],
@@ -115,17 +161,24 @@ class Agent:
         return {"answer": answer, "tries": state["tries"] + 1}
 
     def reflect(self, state):
-        grounded = self.yes(GROUND_SYSTEM, GROUND_HUMAN, context=state["context"], answer=state["answer"])
+        images = [self.rag.get_image(image_id) for image_id in state.get("images", [])]
+        grounded = self.ask_with_images(
+            GROUND_SYSTEM,
+            GROUND_HUMAN,
+            images,
+            context=state["context"],
+            answer=state["answer"],
+        ).lower().startswith("yes")
         useful = self.yes(USEFUL_SYSTEM, USEFUL_HUMAN, question=state["question"], answer=state["answer"])
         return {"grounded": grounded, "useful": useful}
 
     def after_rewrite(self, state):
-        if self.rag.chunks:
+        if self.rag.files:
             return "retrieve"
         return "knowledge"
 
     def after_grade(self, state):
-        if state["context"]:
+        if state["context"] or state.get("images"):
             return "generate"
         return "knowledge"
 
@@ -147,13 +200,14 @@ class Agent:
 
     def build_graph(self):
         graph = StateGraph(State)
-        graph.add_node("rewrite", self.rewrite)
-        graph.add_node("retrieve", self.retrieve)
-        graph.add_node("grade", self.grade)
-        graph.add_node("knowledge", self.knowledge)
-        graph.add_node("search_web", self.search_web)
-        graph.add_node("generate", self.generate)
-        graph.add_node("reflect", self.reflect)
+        retry_policy = RetryPolicy(max_attempts=3)
+        graph.add_node("rewrite", self.rewrite, retry=retry_policy)
+        graph.add_node("retrieve", self.retrieve, retry=retry_policy)
+        graph.add_node("grade", self.grade, retry=retry_policy)
+        graph.add_node("knowledge", self.knowledge, retry=retry_policy)
+        graph.add_node("search_web", self.search_web, retry=retry_policy)
+        graph.add_node("generate", self.generate, retry=retry_policy)
+        graph.add_node("reflect", self.reflect, retry=retry_policy)
         graph.add_edge(START, "rewrite")
         graph.add_conditional_edges("rewrite", self.after_rewrite, ["retrieve", "knowledge"])
         graph.add_edge("retrieve", "grade")

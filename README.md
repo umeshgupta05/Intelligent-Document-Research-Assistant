@@ -1,99 +1,91 @@
 # Intelligent Document Research Assistant
 
-Intelligent Document Research Assistant is a Streamlit application for asking questions across uploaded documents. It combines semantic retrieval powered by Amazon Bedrock embeddings with keyword retrieval, then uses an AWS Bedrock chat model to answer with document context. When the available document context or model knowledge is insufficient, it can fall back to web search through Tavily.
+A local research assistant with a React interface, a FastAPI backend, and Amazon Bedrock-powered retrieval and answers. It searches uploaded documents and images, then cites the retrieved sources in its responses.
 
 ## Features
 
-- Upload PDF, DOCX, TXT, and Markdown files.
-- Split uploaded documents into overlapping text chunks and build an in-memory FAISS vector index.
-- Retrieve relevant passages with a hybrid search strategy:
-  - Dense semantic search using Amazon Titan Text Embeddings on Amazon Bedrock.
-  - Sparse keyword search using BM25.
-  - Reciprocal-rank fusion to combine and rank both result sets.
-- Grade retrieved passages for relevance before generating an answer.
-- Check generated responses for grounding and usefulness, with a limited corrective generation loop.
-- Use the Bedrock chat model's general knowledge and optionally Tavily web search when documents do not provide an answer.
-- Keep a short conversation history in a local `chat_memory.json` file.
-- Clear the indexed documents or conversation from the sidebar.
+- Upload PDF, DOCX, TXT, Markdown, JPEG, and PNG files.
+- Split text documents into overlapping chunks and index them in FAISS.
+- Combine semantic text search with BM25 using LangChain `EnsembleRetriever`.
+- Embed images with Amazon Titan Multimodal Embeddings G1 (`amazon.titan-embed-image-v1`) and retrieve them with text queries.
+- Send matching images to a vision-capable Bedrock chat model as answer context.
+- Retry transient graph-node failures up to three attempts and check generated responses for grounding and usefulness.
+- Fall back to the model's general knowledge and Tavily web search when document context is not useful.
+- Keep conversation history in a local `chat_memory.json` file.
 
-## How it works
-
-1. Upload documents and select **Index documents**.
-2. The app extracts text, splits it into chunks, embeds the chunks with the configured Bedrock embedding model, and builds the dense and BM25 indexes.
-3. When you ask a question, the app rewrites it using recent conversation history when appropriate, then searches the document indexes.
-4. A Bedrock chat model grades the retrieved passages and generates an answer from relevant context.
-5. If no useful document context is found, the assistant tries its general knowledge. If it is not confident or the question needs current information, Tavily web search is used as a fallback.
-6. The answer, source, processing steps, and available references are shown in the chat.
-
-The FAISS index is held in application memory and is cleared when the app process restarts. Conversation history is stored locally in `chat_memory.json`.
+Text and image embeddings use separate FAISS indexes because they come from different embedding models. Both indexes are held in memory; image data is retained in memory for visual answers and image previews.
 
 ## Requirements
 
 - Python 3.10 or later.
+- Node.js 20.19+ or 22.12+.
 - AWS credentials configured for the AWS SDK, with access to Amazon Bedrock in the selected region.
 - Bedrock model access enabled for the configured chat and embedding models.
 - A Tavily API key for web-search fallback.
-
-The app uses the `amazon.titan-embed-text-v2:0` model by default for embeddings. Choose a Bedrock chat model supported by your AWS account and region for `BEDROCK_MODEL_ID`.
+- A vision-capable chat model selected by `BEDROCK_MODEL_ID` to answer questions using retrieved images.
 
 ## Setup
 
-### 1. Create and activate a virtual environment
+### 1. Configure Python
 
 Windows PowerShell:
 
 ```powershell
 py -m venv .venv
 .\.venv\Scripts\Activate.ps1
-```
-
-### 2. Install dependencies
-
-```powershell
 python -m pip install --upgrade pip
 pip install -r requirements.txt
-```
-
-### 3. Configure environment variables
-
-Copy `.env.example` to `.env` and set the model IDs and Tavily key:
-
-```powershell
 Copy-Item .env.example .env
 ```
 
-Configure these values in `.env`:
+Set these values in `.env`:
 
 | Variable | Purpose |
 | --- | --- |
 | `AWS_REGION` | AWS region where your Bedrock models are enabled. |
-| `BEDROCK_MODEL_ID` | Bedrock chat model ID used for answering, grading, and rewriting. |
-| `BEDROCK_EMBEDDING_MODEL_ID` | Bedrock embedding model ID. Defaults to `amazon.titan-embed-text-v2:0`. |
+| `BEDROCK_MODEL_ID` | Vision-capable Bedrock chat model used for answering, grading, and rewriting. |
+| `BEDROCK_EMBEDDING_MODEL_ID` | Text embedding model. Defaults to `amazon.titan-embed-text-v2:0`. |
+| `BEDROCK_IMAGE_EMBEDDING_MODEL_ID` | Multimodal embedding model. Defaults to `amazon.titan-embed-image-v1`. |
 | `TAVILY_API_KEY` | API key used for web-search fallback. |
 
-AWS authentication is provided by the standard AWS credential chain (for example, an AWS profile, environment credentials, or an attached IAM role). Do not put AWS access keys in the README or commit them to source control. The AWS identity must be allowed to invoke the selected Bedrock models and access to those models must be enabled in the AWS account.
+AWS authentication uses the standard AWS credential chain. Do not put AWS access keys in `.env.example` or commit them to source control.
 
-### 4. Start the app
+### 2. Start the API
+
+From the project root:
 
 ```powershell
-streamlit run app.py
+python -m uvicorn app:app --reload
 ```
 
-Open the local URL printed by Streamlit, upload documents in the sidebar, and select **Index documents** before asking questions about them.
+### 3. Start the React app
+
+In another terminal:
+
+```powershell
+Set-Location frontend
+npm install
+npm run dev
+```
+
+Open the local URL printed by Vite (usually `http://localhost:5173`). Vite proxies API requests to FastAPI on port 8000.
+
+To serve the built frontend through FastAPI, run `npm run build` in `frontend`, then start the API from the project root.
 
 ## Project files
 
 | File | Description |
 | --- | --- |
-| `app.py` | Streamlit user interface, document upload, and chat interaction. |
-| `rag.py` | Document loading, chunking, Bedrock embeddings, hybrid retrieval, and ranking. |
-| `agent.py` | LangGraph workflow for retrieval, grading, answer generation, reflection, and web fallback. |
+| `app.py` | FastAPI endpoints for uploads, chat, image references, and the built frontend. |
+| `frontend/` | React/Vite user interface. |
+| `rag.py` | Text and image loading, embedding, indexing, and retrieval. |
+| `agent.py` | LangGraph workflow for retrieval, answer generation, reflection, and web fallback. |
 | `memory.py` | Local JSON-backed conversation history. |
 | `requirements.txt` | Python dependencies. |
-| `.env.example` | Template for application configuration. |
 
 ## Notes
 
-- Uploaded document contents and generated embeddings are processed using the AWS Bedrock model configured for embeddings. Review applicable AWS data handling and regional requirements before using sensitive documents.
-- Web search requires a working `TAVILY_API_KEY`; document retrieval and Bedrock answers are otherwise independent of Tavily.
-- This prototype keeps indexes in memory and does not provide persistent vector storage, user authentication, or multi-user isolation.
+- Uploaded document contents and image data are processed with the configured Amazon Bedrock models. Review AWS data-handling and regional requirements before using sensitive files.
+- Web search requires a working `TAVILY_API_KEY`.
+- Indexes and image data are in memory and are cleared when the API process restarts. Conversation history is stored locally in `chat_memory.json`.
+- This prototype has no authentication or multi-user isolation; run it only in a trusted local environment.

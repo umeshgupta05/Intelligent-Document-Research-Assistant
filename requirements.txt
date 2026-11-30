@@ -1,7 +1,11 @@
-streamlit
+fastapi
+uvicorn[standard]
+python-multipart
 python-dotenv
+boto3
 langgraph
 langchain-core
+langchain-classic
 langchain-aws
 langchain-community
 langchain-text-splitters
